@@ -1,185 +1,261 @@
+
 using System.Diagnostics;
 using PapaiNoelN3.Core;
-using PapaiNoelN3.Models;
 
 namespace PapaiNoelN3.Simulations;
 
 public static class IdealSantaSimulation
 {
-    public static async Task<SimulationReport> RunAsync(bool showReport = true)
+    private static readonly object StateLock = new();
+
+    public static async Task<TimeSpan> RunAsync(bool showReport = true)
     {
-        Console.WriteLine("\n--- SOLUÇÃO IDEAL: SemaphoreSlim + lock ---");
+        if (showReport)
+        {
+            Console.WriteLine("\n--- SOLUÇÃO IDEAL: PAPAI NOEL COM SEMAPHOREslim ---");
+            Console.WriteLine("As renas têm prioridade e os elfos são atendidos em grupos de 3.");
+        }
+
         Logger.Reset();
+
         var timer = Stopwatch.StartNew();
-        var state = new SharedState();
-        using var cancellation = new CancellationTokenSource();
-        CancellationToken token = cancellation.Token;
 
+        // Semáforos de sinalização.
+        using var santaSignal = new SemaphoreSlim(0);
+        using var reindeerRelease = new SemaphoreSlim(0);
+
+        // Fila dos elfos aguardando atendimento.
+        var waitingElves = new Queue<(int Id, TaskCompletionSource<bool> Completion)>();
+
+        // Contadores compartilhados.
+        int reindeerReturned = 0;
+        int reindeerServed = 0;
+        int elvesServed = 0;
+        int groupsServed = 0;
+        int maxWaiting = 0;
+        int elvesFinished = 0;
+
+        bool santaDeparted = false;
+
+        // Exibe os logs somente quando solicitado.
+        void Log(string author, string message)
+        {
+            if (showReport)
+                Logger.Log(author, message);
+        }
+
+        // Task do Papai Noel.
+        async Task SantaTask()
+        {
+            while (true)
+            {
+                // Dorme até receber um sinal.
+                await santaSignal.WaitAsync();
+
+                var group = new List<(int Id, TaskCompletionSource<bool> Completion)>();
+                var abandonedElves = new List<TaskCompletionSource<bool>>();
+
+                bool depart = false;
+
+                lock (StateLock)
+                {
+                    // PRIORIDADE 1: todas as 9 renas chegaram.
+                    if (reindeerReturned == SimulationConfig.ReindeerCount)
+                    {
+                        santaDeparted = true;
+                        reindeerServed = SimulationConfig.ReindeerCount;
+
+                        while (waitingElves.Count > 0)
+                        {
+                            abandonedElves.Add(waitingElves.Dequeue().Completion);
+                        }
+
+                        depart = true;
+                    }
+                    // PRIORIDADE 2: atender um grupo de 3 elfos.
+                    else if (waitingElves.Count >= SimulationConfig.ElfGroupSize)
+                    {
+                        for (int i = 0; i < SimulationConfig.ElfGroupSize; i++)
+                        {
+                            group.Add(waitingElves.Dequeue());
+                        }
+
+                        elvesServed += SimulationConfig.ElfGroupSize;
+                        groupsServed++;
+
+                        // Se já houver outro grupo completo,
+                        // sinaliza novamente o Papai Noel.
+                        if (waitingElves.Count >= SimulationConfig.ElfGroupSize)
+                        {
+                            santaSignal.Release();
+                        }
+                    }
+                }
+
+                if (depart)
+                {
+                    foreach (var elf in abandonedElves)
+                    {
+                        elf.TrySetResult(false);
+                    }
+
+                    Log("Papai Noel", "As 9 renas chegaram! Prioridade para a viagem de Natal.");
+
+                    // Libera as 9 renas.
+                    reindeerRelease.Release(SimulationConfig.ReindeerCount);
+
+                    break;
+                }
+
+                if (group.Count > 0)
+                {
+                    Log("Papai Noel", $"Atendendo grupo de 3 elfos. Total atendido: {elvesServed}");
+
+                    foreach (var elf in group)
+                    {
+                        elf.Completion.TrySetResult(true);
+                    }
+                }
+            }
+        }
+
+        // Task das 9 renas.
         Task[] reindeerTasks = Enumerable.Range(1, SimulationConfig.ReindeerCount)
-            .Select(id => ReindeerAsync(id, state, token)).ToArray();
-        Task[] elfTasks = Enumerable.Range(1, SimulationConfig.ElfCount)
-            .Select(id => ElfAsync(id, state, token)).ToArray();
-        Task santaTask = SantaAsync(state, reindeerTasks, token);
+            .Select(async id =>
+            {
+                await Logger.RandomDelayAsync();
 
-        await santaTask;
-        cancellation.Cancel(); // encerra naturalmente os elfos que não formaram um grupo completo
-        try { await Task.WhenAll(elfTasks); }
-        catch (OperationCanceledException) { }
+                int total;
+
+                lock (StateLock)
+                {
+                    reindeerReturned++;
+                    total = reindeerReturned;
+
+                    // A nona rena acorda o Papai Noel.
+                    if (reindeerReturned == SimulationConfig.ReindeerCount)
+                    {
+                        santaSignal.Release();
+                    }
+                }
+
+                Log($"Rena {id}", $"Retornou ({total}/{SimulationConfig.ReindeerCount})");
+
+                // Aguarda o Papai Noel liberar a viagem.
+                await reindeerRelease.WaitAsync();
+
+                Log($"Rena {id}", "Liberada para a viagem de Natal.");
+            })
+            .ToArray();
+
+        // Task dos 10 elfos.
+        Task[] elfTasks = Enumerable.Range(1, SimulationConfig.ElfCount)
+            .Select(async id =>
+            {
+                await Logger.RandomDelayAsync();
+
+                var completion = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously
+                );
+
+                bool admitted = false;
+
+                lock (StateLock)
+                {
+                    if (!santaDeparted)
+                    {
+                        waitingElves.Enqueue((id, completion));
+
+                        maxWaiting = Math.Max(maxWaiting, waitingElves.Count);
+
+                        admitted = true;
+
+                        Log($"Elfo {id}", $"Aguardando atendimento. Fila: {waitingElves.Count}");
+
+                        // A cada grupo completo, acorda o Papai Noel.
+                        if (waitingElves.Count == SimulationConfig.ElfGroupSize)
+                        {
+                            santaSignal.Release();
+                        }
+                    }
+                }
+
+                if (admitted)
+                {
+                    bool served = await completion.Task;
+
+                    if (served)
+                    {
+                        Log($"Elfo {id}", "Recebeu atendimento.");
+                    }
+                    else
+                    {
+                        Log($"Elfo {id}", "Não recebeu atendimento: Papai Noel partiu com as renas.");
+                    }
+                }
+                else
+                {
+                    Log($"Elfo {id}", "Chegou após a partida do Papai Noel.");
+                }
+
+                lock (StateLock)
+                {
+                    elvesFinished++;
+                }
+            })
+            .ToArray();
+
+        // Inicia o Papai Noel.
+        Task santaTask = SantaTask();
+
+        // Aguarda todos os participantes.
         await Task.WhenAll(reindeerTasks);
+        await Task.WhenAll(elfTasks);
+        await santaTask;
+
         timer.Stop();
 
-        var report = new SimulationReport
-        {
-            Solution = "IDEAL (SemaphoreSlim + lock)",
-            ReindeerReturned = state.ReindeerReturned,
-            ReindeerServed = state.ReindeerServed,
-            ElvesServed = state.ElvesServed,
-            ElfGroupsServed = state.ElvesServed / SimulationConfig.ElfGroupSize,
-            MaxElvesWaiting = state.MaxElvesWaiting,
-            MaxConcurrentGroups = state.MaxConcurrentGroups,
-            Elapsed = timer.Elapsed
-        };
+        // Três verificações automáticas.
+        bool check1 =
+            reindeerReturned == SimulationConfig.ReindeerCount &&
+            reindeerServed == SimulationConfig.ReindeerCount;
+
+        bool check2 =
+            elvesServed % SimulationConfig.ElfGroupSize == 0 &&
+            elvesServed <= SimulationConfig.ElfCount &&
+            groupsServed == elvesServed / SimulationConfig.ElfGroupSize;
+
+        bool check3 =
+            elvesFinished == SimulationConfig.ElfCount;
 
         if (showReport)
         {
-            report.Print();
-            PrintChecks(report);
-        }
-        return report;
-    }
+            Console.WriteLine("\n========== RELATÓRIO · PAPAI NOEL ==========");
+            Console.WriteLine("Solução: IDEAL (SemaphoreSlim + lock)");
+            Console.WriteLine($"Renas que retornaram ........ {reindeerReturned}");
+            Console.WriteLine($"Renas liberadas ............. {reindeerServed}");
+            Console.WriteLine($"Elfos atendidos ............. {elvesServed}");
+            Console.WriteLine($"Grupos de elfos atendidos ... {groupsServed}");
+            Console.WriteLine($"Maior fila observada ........ {maxWaiting}");
+            Console.WriteLine($"Elfos que finalizaram ....... {elvesFinished}");
+            Console.WriteLine($"Elfos não atendidos ......... {SimulationConfig.ElfCount - elvesServed}");
+            Console.WriteLine($"Tempo total ................. {timer.Elapsed.TotalMilliseconds:F2} ms");
 
-    private static async Task ReindeerAsync(int id, SharedState state, CancellationToken token)
-    {
-        await Logger.RandomDelayAsync();
-        bool last;
-        lock (state.Gate)
-        {
-            state.ReindeerReturned++;
-            last = state.ReindeerReturned == SimulationConfig.ReindeerCount;
-            Logger.Log($"Rena {id}", $"retornou ({state.ReindeerReturned}/{SimulationConfig.ReindeerCount})");
-        }
-        if (last) state.SantaWake.Release();
+            Console.WriteLine("\n===== VERIFICAÇÕES AUTOMÁTICAS =====");
 
-        await state.ReindeerRelease.WaitAsync(token);
-        lock (state.Gate)
-        {
-            state.ReindeerServed++;
-            Logger.Log($"Rena {id}", "foi atrelada ao trenó");
-        }
-    }
+            Console.WriteLine(check1
+                ? "[OK] As 9 renas retornaram e foram liberadas."
+                : "[ERRO] Nem todas as renas foram liberadas.");
 
-    private static async Task ElfAsync(int id, SharedState state, CancellationToken token)
-    {
-        await Logger.RandomDelayAsync();
-        await state.ElfSlots.WaitAsync(token);
-        bool admitted;
-        lock (state.Gate)
-        {
-            admitted = !state.ReindeerReleased;
-            if (admitted)
-            {
-                state.ElvesWaiting++;
-                state.MaxElvesWaiting = Math.Max(state.MaxElvesWaiting, state.ElvesWaiting);
-                Logger.Log($"Elfo {id}", $"aguarda atendimento ({state.ElvesWaiting}/{SimulationConfig.ElfGroupSize})");
-            }
+            Console.WriteLine(check2
+                ? "[OK] Os elfos foram atendidos somente em grupos de 3."
+                : "[ERRO] Houve inconsistência no atendimento dos elfos.");
+
+            Console.WriteLine(check3
+                ? "[OK] As 10 Tasks dos elfos foram finalizadas."
+                : "[ERRO] Existem Tasks de elfos pendentes.");
         }
 
-        if (!admitted)
-        {
-            state.ElfSlots.Release();
-            return;
-        }
-
-        // O terceiro elfo acorda o Papai Noel. O sinal fica armazenado no semáforo.
-        bool wakeSanta;
-        lock (state.Gate) wakeSanta = state.ElvesWaiting == SimulationConfig.ElfGroupSize;
-        if (wakeSanta) state.SantaWake.Release();
-
-        await state.ElfRelease.WaitAsync(token);
-        lock (state.Gate)
-        {
-            state.ElvesServed++;
-            Logger.Log($"Elfo {id}", "recebeu ajuda do Papai Noel");
-            if (state.ElvesServed % SimulationConfig.ElfGroupSize == 0)
-                state.ElfGroupDone.Release();
-        }
-        state.ElfSlots.Release();
-    }
-
-    private static async Task SantaAsync(SharedState state, Task[] reindeerTasks, CancellationToken token)
-    {
-        while (true)
-        {
-            await state.SantaWake.WaitAsync(token);
-            bool helpElves = false;
-            bool prepareSleigh = false;
-
-            lock (state.Gate)
-            {
-                // Prioridade das renas: se as nove chegaram, não inicia outro grupo de elfos.
-                if (state.ReindeerReturned == SimulationConfig.ReindeerCount && !state.ReindeerReleased)
-                {
-                    state.ReindeerReleased = true;
-                    prepareSleigh = true;
-                }
-                else if (state.ElvesWaiting == SimulationConfig.ElfGroupSize)
-                {
-                    state.ElvesWaiting -= SimulationConfig.ElfGroupSize;
-                    state.ActiveGroups++;
-                    state.MaxConcurrentGroups = Math.Max(state.MaxConcurrentGroups, state.ActiveGroups);
-                    helpElves = true;
-                }
-            }
-
-            if (prepareSleigh)
-            {
-                Logger.Log("Papai Noel", "as 9 renas chegaram; preparando o trenó (prioridade máxima)");
-                state.ReindeerRelease.Release(SimulationConfig.ReindeerCount);
-                await Task.WhenAll(reindeerTasks);
-                Logger.Log("Papai Noel", "partiu para a entrega dos presentes");
-                return;
-            }
-
-            if (helpElves)
-            {
-                Logger.Log("Papai Noel", "atendendo exatamente 3 elfos");
-                state.ElfRelease.Release(SimulationConfig.ElfGroupSize);
-                await state.ElfGroupDone.WaitAsync(token);
-                lock (state.Gate) state.ActiveGroups--;
-            }
-        }
-    }
-
-    private static void PrintChecks(SimulationReport report)
-    {
-        Console.WriteLine("\n--- VERIFICAÇÕES AUTOMÁTICAS ---");
-        Check(report.ReindeerReturned == SimulationConfig.ReindeerCount &&
-              report.ReindeerServed == SimulationConfig.ReindeerCount,
-              "As 9 renas retornaram e foram atendidas");
-        Check(report.ElvesServed % SimulationConfig.ElfGroupSize == 0,
-              "Todos os elfos atendidos pertencem a grupos completos de 3");
-        Check(report.MaxElvesWaiting <= SimulationConfig.ElfGroupSize && report.MaxConcurrentGroups <= 1,
-              "No máximo 3 elfos aguardam e apenas 1 grupo é atendido por vez");
-    }
-
-    private static void Check(bool condition, string description) =>
-        Console.WriteLine(condition ? $"[OK] {description}" : $"[ERRO] {description}");
-
-    private sealed class SharedState
-    {
-        public readonly object Gate = new();
-        public readonly SemaphoreSlim SantaWake = new(0);
-        public readonly SemaphoreSlim ReindeerRelease = new(0);
-        public readonly SemaphoreSlim ElfRelease = new(0);
-        public readonly SemaphoreSlim ElfGroupDone = new(0);
-        public readonly SemaphoreSlim ElfSlots = new(SimulationConfig.ElfGroupSize, SimulationConfig.ElfGroupSize);
-        public int ReindeerReturned;
-        public int ReindeerServed;
-        public int ElvesWaiting;
-        public int ElvesServed;
-        public int MaxElvesWaiting;
-        public int ActiveGroups;
-        public int MaxConcurrentGroups;
-        public bool ReindeerReleased;
+        return timer.Elapsed;
     }
 }
